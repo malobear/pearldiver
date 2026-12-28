@@ -1,0 +1,7 @@
+{
+  "names": {
+    "ls1": "My static",
+    "cwls1": "Midnight Crew"
+  },
+  "start_with": ["cwls1", "tell", "party"]
+}

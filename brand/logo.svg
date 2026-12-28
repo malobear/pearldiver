@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#4a66c9"/><stop offset="1" stop-color="#22327c"/></linearGradient>
+    <radialGradient id="pearl" cx=".36" cy=".3" r=".8"><stop stop-color="#fff"/><stop offset=".45" stop-color="#f1ecfa"/><stop offset=".75" stop-color="#c3c9ee"/><stop offset="1" stop-color="#8ecfc9"/></radialGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#sea)"/>
+  <path fill="url(#pearl)" d="M32 11a20 20 0 1 1-9.6 37.6L12.4 52.4l3.5-9.7A20 20 0 0 1 32 11Z"/>
+</svg>

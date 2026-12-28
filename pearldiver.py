@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Pearldiver: search and read back your FFXIV chat history, saved by the Chat 2 plugin.
+
+Runs a small web page on this computer only. It never opens the live database:
+it copies the files and reads the copy, so it can't lock or change anything the
+game is using.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
+from collections import Counter
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+HERE = Path(__file__).resolve().parent
+WEB = HERE / "web"
+DB = "chat-sqlite.db"
+IDLE_EXIT = 60 * 60  # quit after an hour with no open page
+
+# Chat 2's ChatType number -> channel. Anything not listed (system lines, NPCs, loot) is skipped.
+CHANNELS = {10: "say", 11: "shout", 30: "shout", 12: "tell", 13: "tell", 14: "party",
+            32: "party", 15: "alliance", 24: "fc", 27: "novice", 28: "emote", 29: "emote",
+            36: "pvp", 37: "cwls1"}
+CHANNELS.update({16 + i: f"ls{i + 1}" for i in range(8)})
+CHANNELS.update({101 + i: f"cwls{i + 2}" for i in range(7)})
+
+LABELS = {"say": "Say", "shout": "Shout and yell", "tell": "Tells", "party": "Party",
+          "alliance": "Alliance", "fc": "Free company", "novice": "Novice network",
+          "emote": "Emotes", "pvp": "PvP team"}
+LABELS.update({f"ls{i}": f"Linkshell {i}" for i in range(1, 9)})
+LABELS.update({f"cwls{i}": f"Cross-world linkshell {i}" for i in range(1, 9)})
+
+# Icons inside messages: 88 separates name and world, 54/55 wrap auto-translate phrases.
+ICONS = {88: "\0", 54: "\ue040", 55: "\ue041"}
+NAME = re.compile(r"([^\W\d_][\w'\-.]*(?: [^\W\d_][\w'\-.]*)?)(?:\0(\w+))?")
+
+
+def unpack(buf):
+    """Minimal MessagePack reader, covering what Chat 2 writes."""
+    pos = 0
+
+    def take(n):
+        nonlocal pos
+        if pos + n > len(buf):
+            raise ValueError("truncated message")
+        out = buf[pos:pos + n]
+        pos += n
+        return out
+
+    def uint(n):
+        return int.from_bytes(take(n), "big")
+
+    def value():
+        c = uint(1)
+        if c < 0x80:
+            return c
+        if c < 0x90:
+            return {str(value()): value() for _ in range(c & 15)}
+        if c < 0xA0:
+            return [value() for _ in range(c & 15)]
+        if c < 0xC0:
+            return take(c & 31).decode("utf-8", "replace")
+        if c == 0xC0:
+            return None
+        if c in (0xC2, 0xC3):
+            return c == 0xC3
+        if 0xC4 <= c <= 0xC6:
+            return bytes(take(uint(1 << (c - 0xC4))))
+        if c in (0xCA, 0xCB):
+            take(4 if c == 0xCA else 8)
+            return 0.0
+        if 0xCC <= c <= 0xCF:
+            return uint(1 << (c - 0xCC))
+        if 0xD0 <= c <= 0xD3:
+            return int.from_bytes(take(1 << (c - 0xD0)), "big", signed=True)
+        if 0xD9 <= c <= 0xDB:
+            return take(uint(1 << (c - 0xD9))).decode("utf-8", "replace")
+        if c in (0xDC, 0xDD):
+            return [value() for _ in range(uint(2 if c == 0xDC else 4))]
+        if c >= 0xE0:
+            return c - 256
+        raise ValueError(f"unsupported type {c:#x}")
+
+    return value()
+
+
+def flatten(chunks):
+    """Chunks are [0, [..., text]] or [1, [..., icon id]]."""
+    out = []
+    for kind, fields in chunks:
+        out.append((fields[-1] or "") if kind == 0 else ICONS.get(fields[-1], ""))
+    return "".join(out)
+
+
+def decode(rowid, date, chat_type, sender, content):
+    """One database row -> (message for the page, was it sent by this player)."""
+    chunks = unpack(sender)
+    who = NAME.search(re.sub(r"^\[[^\]]*\]", "", flatten(chunks)))
+    msg = {"i": rowid, "t": date, "c": CHANNELS[chat_type],
+           "n": who[1] if who else "", "x": flatten(unpack(content)).replace("\0", " @ ").strip()}
+    if who and who[2]:
+        msg["w"] = who[2]
+    if chat_type in (28, 29):
+        msg["k"] = "emote"
+    elif chat_type == 12:
+        msg["k"] = "out"
+    # The game links everyone's name except your own.
+    own = bool(who) and chat_type not in (12, 13, 29) and not any(f[1] for _, f in chunks)
+    return msg, own
+
+
+class Unavailable(Exception):
+    pass
+
+
+class Log:
+    """The player chat in one Chat 2 folder, kept up to date as the game writes to it."""
+
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.lock = threading.Lock()
+        self.tmp = Path(tempfile.mkdtemp(prefix="pearldiver-"))  # private to this user
+        self.gen = int(time.time())
+        self.running = (None, False)
+        self.clear()
+
+    def clear(self):
+        self.stamp = None
+        self.messages = []
+        self.last_row = 0
+        self.receivers = {}  # character id -> small number, so ids never reach the page
+        self.own = {}        # small number -> names seen on that character's own messages
+
+    def signature(self):
+        """Changes whenever the game writes a message."""
+        out = []
+        for name in (DB, DB + "-wal"):
+            try:
+                s = (self.folder / name).stat()
+                out.append((s.st_ino, s.st_size, s.st_mtime_ns))
+            except FileNotFoundError:
+                out.append(None)
+        # Windows can be slow to update file times, so also read SQLite's own change counter.
+        try:
+            with open(self.folder / (DB + "-shm"), "rb") as f:
+                out.append(f.read(48))
+        except OSError:
+            out.append(None)
+        return tuple(out)
+
+    def copy(self, files):
+        if sys.platform == "darwin":  # an instant clone that takes no extra disk space
+            done = subprocess.run(["/bin/cp", "-c", *map(str, files), str(self.tmp)],
+                                  stderr=subprocess.DEVNULL)
+            return done.returncode == 0
+        try:
+            for f in files:
+                shutil.copyfile(f, self.tmp / f.name)
+            return True
+        except OSError:
+            return False
+
+    def snapshot(self):
+        """Copy database + write-ahead log; only accept a pair that didn't change meanwhile."""
+        for _ in range(8):
+            before = self.signature()
+            if before[0] is None:
+                raise Unavailable(f"No Chat 2 history found in {self.folder}")
+            for old in self.tmp.iterdir():
+                old.unlink()
+            files = [self.folder / DB]
+            if before[1]:
+                files.append(self.folder / (DB + "-wal"))
+            if self.copy(files) and self.signature() == before:
+                return before
+            time.sleep(0.05)
+        raise Unavailable("Chat 2's database is busy. Trying again.")
+
+    def refresh(self):
+        with self.lock:
+            if self.stamp and self.signature() == self.stamp:
+                return
+            stamp = self.snapshot()
+            con = sqlite3.connect(str(self.tmp / DB))
+            try:
+                top = con.execute("select coalesce(max(rowid), 0) from messages").fetchone()[0]
+                if top < self.last_row:  # history was cleared or rebuilt
+                    self.clear()
+                    self.gen += 1
+                marks = ",".join("?" * len(CHANNELS))
+                rows = con.execute(
+                    "select Receiver, rowid, Date, ChatType, Sender, Content from messages "
+                    f"where rowid > ? and Deleted = 0 and ChatType in ({marks}) order by rowid",
+                    (self.last_row, *CHANNELS)).fetchall()
+            except sqlite3.Error as e:
+                raise Unavailable(f"Couldn't read Chat 2's database: {e}")
+            finally:
+                con.close()
+            for receiver, *row in rows:
+                try:
+                    msg, own = decode(*row)
+                except (ValueError, IndexError, TypeError) as e:
+                    print(f"skipped row {row[0]}: {e}", file=sys.stderr)
+                    continue
+                msg["r"] = self.receivers.setdefault(receiver, len(self.receivers))
+                if own:
+                    self.own.setdefault(msg["r"], Counter())[msg["n"]] += 1
+                self.messages.append(msg)
+            self.last_row = top
+            self.stamp = stamp
+
+    def game_running(self):
+        at, state = self.running
+        if at is None or time.monotonic() - at > 10:
+            state = find_game()
+            self.running = (time.monotonic(), state)
+        return state
+
+    def newer_than(self, row):
+        i = len(self.messages)
+        while i and self.messages[i - 1]["i"] > row:
+            i -= 1
+        return self.messages[i:]
+
+    def since(self, row, gen):
+        self.refresh()
+        with self.lock:
+            fresh = gen != self.gen
+            return {"gen": self.gen, "reset": fresh, "last": self.last_row,
+                    "messages": self.messages if fresh else self.newer_than(row),
+                    "me": {r: names.most_common(1)[0][0] for r, names in self.own.items()},
+                    "game": self.game_running()}
+
+    def close(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def find_game():
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq ffxiv_dx11.exe", "/NH"],
+                                 capture_output=True, text=True, creationflags=0x08000000).stdout
+            return "ffxiv_dx11.exe" in out
+        return subprocess.run(["pgrep", "-f", "ffxiv_dx11.exe"],
+                              stdout=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+def read_settings():
+    """settings.json is optional. Anything missing or malformed falls back to the defaults."""
+    try:
+        raw = json.loads((HERE / "settings.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    raw = raw if isinstance(raw, dict) else {}
+    names, start = raw.get("names"), raw.get("start_with")
+    return {
+        "names": {k: str(v) for k, v in names.items() if k in LABELS} if isinstance(names, dict) else {},
+        "start": [c for c in start if c in LABELS] if isinstance(start, list) else [],
+        "folder": raw["folder"] if isinstance(raw.get("folder"), str) else None,
+    }
+
+
+def default_folder():
+    home = Path.home()
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA", home / "AppData/Roaming")) / "XIVLauncher/pluginConfigs/ChatTwo"
+    if sys.platform == "darwin":
+        return home / "Library/Application Support/XIV on Mac/pluginConfigs/ChatTwo"
+    return home / ".xlcore/pluginConfigs/ChatTwo"
+
+
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
+          "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+          "/style.css": ("style.css", "text/css; charset=utf-8"),
+          "/logo.svg": ("logo.svg", "image/svg+xml")}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        server = self.server
+        # Refuse anything not addressed to this machine by name, so other sites can't reach the log.
+        if self.headers.get("Host") not in (f"localhost:{server.server_port}", f"127.0.0.1:{server.server_port}"):
+            return self.reply(403, b"Forbidden", "text/plain")
+        server.last_seen = time.monotonic()
+        url = urlparse(self.path)
+        if url.path == "/api/messages":
+            q = parse_qs(url.query)
+            try:
+                since, gen = int(q.get("since", ["0"])[0]), int(q.get("gen", ["0"])[0])
+            except ValueError:
+                return self.reply(400, b"Bad request", "text/plain")
+            try:
+                settings = server.settings()
+                code, body = 200, {**server.log.since(since, gen), "start": settings["start"],
+                                   "labels": {**LABELS, **settings["names"]}}
+            except Unavailable as e:
+                code, body = 503, {"error": str(e)}
+            return self.reply(code, json.dumps(body, ensure_ascii=False).encode(), "application/json")
+        if url.path == "/game-font.ttf":  # the game's own symbols, from Chat 2's folder
+            try:
+                return self.reply(200, (server.log.folder / "FFXIV_Lodestone_SSF.ttf").read_bytes(), "font/ttf")
+            except OSError:
+                return self.reply(404, b"Not found", "text/plain")
+        if url.path in STATIC:
+            name, kind = STATIC[url.path]
+            return self.reply(200, (WEB / name).read_bytes(), kind)
+        self.reply(404, b"Not found", "text/plain")
+
+    def reply(self, code, body, kind):
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+                         "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def version_string(self):
+        return "Pearldiver"
+
+    def log_message(self, *_):
+        pass
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"  # on Windows this would let two copies share a port
+
+    def __init__(self, log, port, settings=read_settings):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.log, self.settings, self.last_seen = log, settings, time.monotonic()
+
+
+def already_running(port):
+    try:
+        con = HTTPConnection("127.0.0.1", port, timeout=2)
+        con.request("GET", "/logo.svg")
+        return con.getresponse().getheader("Server") == "Pearldiver"
+    except OSError:
+        return False
+
+
+def main():
+    p = argparse.ArgumentParser(prog="pearldiver", description="Search and read back your FFXIV Chat 2 history.")
+    p.add_argument("--folder", help="Chat 2's folder, if it isn't in the usual place")
+    p.add_argument("--port", type=int, help="port to use (default 4714)")
+    p.add_argument("--demo", action="store_true", help="try it with made-up chat, no game needed")
+    p.add_argument("--no-browser", action="store_true", help="don't open the page automatically")
+    args = p.parse_args()
+
+    port = args.port or (4715 if args.demo else 4714)
+    page = f"http://localhost:{port}/"
+    if already_running(port):
+        print(f"Pearldiver is already running: {page}")
+        if not args.no_browser:
+            webbrowser.open(page)
+        return
+
+    demo_dir = None
+    settings = read_settings
+    if args.demo:
+        import demo
+        demo_dir = tempfile.mkdtemp(prefix="pearldiver-demo-")
+        demo.build(demo_dir)
+        folder, settings = demo_dir, lambda: demo.SETTINGS
+    else:
+        folder = args.folder or read_settings()["folder"] or default_folder()
+
+    log = Log(Path(folder).expanduser())
+    try:
+        server = Server(log, port, settings)
+    except OSError as e:
+        log.close()
+        sys.exit(f"Couldn't use port {port} ({e.strerror}). Try another one with --port 4720")
+
+    def stop(*_):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    def idle():
+        while time.monotonic() - server.last_seen < IDLE_EXIT:
+            time.sleep(30)
+        stop()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    threading.Thread(target=idle, daemon=True).start()
+    print(f"Pearldiver is running: {page}\nPress Ctrl+C to stop.", flush=True)
+    if not args.no_browser:
+        webbrowser.open(page)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        log.close()
+        if demo_dir:
+            shutil.rmtree(demo_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
