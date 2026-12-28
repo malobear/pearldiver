@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -244,12 +245,20 @@ class Serving(Base):
         return res.status, res.read()
 
     def test_page_and_messages(self):
-        for path in ("/", "/app.js", "/style.css", "/logo.svg"):
+        for path in ("/", "/app.js", "/lang.js", "/style.css", "/logo.svg"):
             self.assertEqual(self.get(path)[0], 200, path)
         status, body = self.get("/api/messages")
         data = json.loads(body)
         self.assertEqual(status, 200)
-        self.assertEqual(data["labels"]["cwls1"], "Midnight Crew")
+        self.assertEqual(data["names"]["cwls1"], "Midnight Crew")
+
+    def test_says_what_went_wrong_in_a_way_the_page_can_translate(self):
+        self.server.log = pearldiver.Log(self.folder / "nowhere")
+        self.addCleanup(self.server.log.close)
+        status, body = self.get("/api/messages")
+        data = json.loads(body)
+        self.assertEqual((status, data["code"]), (503, "missing"))
+        self.assertEqual(data["details"], [str(self.folder / "nowhere")])
 
     def test_only_answers_to_this_computer(self):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
@@ -261,6 +270,35 @@ class Serving(Base):
 
     def test_finds_a_copy_already_running(self):
         self.assertTrue(pearldiver.already_running(self.server.server_port))
+
+
+class Languages(unittest.TestCase):
+    def setUp(self):
+        text = (pearldiver.WEB / "lang.js").read_text("utf-8")
+        self.languages = json.loads(text.split("const LANGUAGES =", 1)[1].strip().rstrip(";"))
+
+    def test_every_language_says_everything(self):
+        def gaps(words):  # what gets filled in, such as {name}
+            forms = words.values() if isinstance(words, dict) else [words]
+            return [set(re.findall(r"{(\w+)}", form)) for form in forms]
+
+        english = self.languages["en"]
+        self.assertLessEqual({"en", "ja", "de", "fr"}, set(self.languages))
+        for code, words in self.languages.items():
+            self.assertEqual(set(words), set(english), code)
+            for key in english:
+                self.assertTrue(all(g == gaps(english[key])[0] for g in gaps(words[key])), f"{code}: {key}")
+                self.assertTrue(isinstance(words[key], str) or "other" in words[key], f"{code}: {key}")
+
+    def test_the_page_only_asks_for_words_that_exist(self):
+        english = self.languages["en"]
+        page = (pearldiver.WEB / "index.html").read_text("utf-8")
+        script = (pearldiver.WEB / "app.js").read_text("utf-8")
+        asked = set(re.findall(r'data-(?:text|label)="(\w+)"', page)) | set(re.findall(r'\btr\("(\w+)"', script))
+        self.assertGreater(len(asked), 15)
+        self.assertLessEqual(asked, set(english))
+        self.assertLessEqual({re.sub(r"\d$", "", c) for c in pearldiver.KNOWN}, set(english))
+        self.assertLessEqual({"busy", "missing", "unreadable"}, set(english))
 
 
 if __name__ == "__main__":
