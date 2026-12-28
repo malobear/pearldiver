@@ -2,6 +2,8 @@
 
 # Pearldiver: search and read back your FFXIV chat history
 
+**English** · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
+
 [![Tests](https://github.com/malobear/pearldiver/actions/workflows/tests.yml/badge.svg)](https://github.com/malobear/pearldiver/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -27,6 +29,8 @@ It's for the morning after: what plot did she say, when are we meeting, what was
 - **Updates live while you play.** New messages show up within a couple of seconds.
 - **Shows only the channels you want.** Tick one linkshell on its own, or mix in tells, party and emotes.
 - **Names your linkshells.** Call them what you like instead of "Cross-world linkshell 5".
+- **Speaks English, Japanese, German and French.** It starts in your browser's language, and the menu at the top
+  left changes it. The chat itself stays as people wrote it.
 - **Has light and dark themes** that follow your computer's setting.
 
 ![Searching FFXIV chat history for the word plot, with matches from different nights](docs/screenshots/search.png)

@@ -10,14 +10,17 @@
 </head>
 <body>
 <aside>
-  <p class="brand"><img src="/logo.svg" alt="" width="28" height="28">Pearldiver</p>
+  <div class="top">
+    <p class="brand"><img src="/logo.svg" alt="" width="28" height="28">Pearldiver</p>
+    <label><span class="sr" data-text="language">Language</span><select id="language"></select></label>
+  </div>
   <label class="search">
-    <span class="sr">Search every night</span>
+    <span class="sr" data-text="searchEvery">Search every night</span>
     <input id="search" type="search" placeholder="Search every night" autocomplete="off" spellcheck="false">
   </label>
-  <nav id="nights" aria-label="Nights"></nav>
+  <nav id="nights" data-label="nights" aria-label="Nights"></nav>
   <details id="channels" open>
-    <summary>Channels</summary>
+    <summary data-text="channels">Channels</summary>
     <div id="channel-list"></div>
   </details>
 </aside>
@@ -29,9 +32,10 @@
     </div>
     <p id="status" role="status"></p>
   </header>
-  <div id="scroll" tabindex="0" aria-label="Messages"><div id="log"></div></div>
+  <div id="scroll" tabindex="0" data-label="messages" aria-label="Messages"><div id="log"></div></div>
   <button id="jump" type="button" hidden></button>
 </main>
+<script src="/lang.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

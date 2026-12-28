@@ -6,6 +6,7 @@ Pearldiver is a small Python program and one web page. It has no dependencies to
 |---|---|
 | `pearldiver.py` | Reads the saved history and serves the page to your own computer |
 | `web/` | The page: nights, search, channels and live updates |
+| `web/lang.js` | Every word on the page, in each language |
 | `demo.py` | Made-up chat for `--demo`, the screenshots and the tests |
 | `tests/` | Tests, run on Windows, macOS and Linux for every change |
 
@@ -59,10 +60,20 @@ your plugins' files.
 A night runs from noon to noon, in your computer's time zone. A session that goes past midnight stays in
 one piece, filed under the day it started.
 
+## Languages
+
+The page starts in your browser's language if it has it, and in English if not. Dates and times follow the
+language you pick. Channel names are the ones the game uses in its own log filters. The messages Pearldiver
+prints in its own window are in English only.
+
+To fix a translation, change it in `web/lang.js`. To add a language, copy the `en` block there, give it the
+language's two-letter code and translate the right-hand side. Keep the words in `{curly brackets}` as they are.
+It shows up in the menu by itself.
+
 ## Limits
 
 - All your player chat is loaded into the page, which keeps search instant. In a test with 300,000
   messages, the first load took about 8 seconds on an Apple M5 Mac, and new messages after that were instant.
 - Linkshell numbers belong to a character and can change when you leave one. If you play several
   characters, "Linkshell 1" can mean a different linkshell on each.
-- The channels you tick are remembered by your browser, not in a file.
+- The channels you tick and the language you pick are remembered by your browser, not in a file.

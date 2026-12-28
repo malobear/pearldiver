@@ -39,11 +39,7 @@ CHANNELS = {10: "say", 11: "shout", 30: "shout", 12: "tell", 13: "tell", 14: "pa
 CHANNELS.update({16 + i: f"ls{i + 1}" for i in range(8)})
 CHANNELS.update({101 + i: f"cwls{i + 2}" for i in range(7)})
 
-LABELS = {"say": "Say", "shout": "Shout and yell", "tell": "Tells", "party": "Party",
-          "alliance": "Alliance", "fc": "Free company", "novice": "Novice network",
-          "emote": "Emotes", "pvp": "PvP team"}
-LABELS.update({f"ls{i}": f"Linkshell {i}" for i in range(1, 9)})
-LABELS.update({f"cwls{i}": f"Cross-world linkshell {i}" for i in range(1, 9)})
+KNOWN = set(CHANNELS.values())  # the page has a name for each of these in every language
 
 # Icons inside messages: 88 separates name and world, 54/55 wrap auto-translate phrases.
 ICONS = {88: "\0", 54: "\ue040", 55: "\ue041"}
@@ -165,7 +161,11 @@ def same_line(msg):
 
 
 class Unavailable(Exception):
-    pass
+    """There's nothing to show yet. The page has its own words for each code; details fill the gap in them."""
+
+    def __init__(self, code, text, *details):
+        super().__init__(text)
+        self.code, self.details = code, [str(d) for d in details]
 
 
 class Log:
@@ -226,7 +226,7 @@ class Log:
         for _ in range(8):
             before = self.signature()
             if before[0] is None:
-                raise Unavailable("Chat 2's history went missing. Trying again.")
+                raise Unavailable("busy", "Chat 2's history went missing. Trying again.")
             for old in self.tmp.iterdir():
                 old.unlink()
             files = [self.folder / DB]
@@ -235,7 +235,7 @@ class Log:
             if self.copy(files) and self.signature() == before:
                 return before
             time.sleep(0.05)
-        raise Unavailable("Chat 2's database is busy. Trying again.")
+        raise Unavailable("busy", "Chat 2's database is busy. Trying again.")
 
     def start_over(self):
         self.clear()
@@ -254,8 +254,8 @@ class Log:
             files = self.messenger_files()
             chat2 = self.signature()[0] is not None
             if not chat2 and not files:
-                looked = f"{self.folder} or {self.messenger}" if self.messenger else self.folder
-                raise Unavailable(f"No Chat 2 or Messenger history found in {looked}")
+                looked = [str(p) for p in (self.folder, self.messenger) if p]
+                raise Unavailable("missing", f"No Chat 2 or Messenger history found in {' or '.join(looked)}", *looked)
             shared = {messenger_channel(f.stem) for f in files}
             # Start again if Chat 2 was installed or removed, or Messenger began logging another channel.
             if self.count and (chat2 != bool(self.stamp) or not shared <= self.shared):
@@ -282,7 +282,7 @@ class Log:
                 f"where rowid > ? and Deleted = 0 and ChatType in ({marks}) order by rowid",
                 (self.last_row, *CHANNELS)).fetchall()
         except sqlite3.Error as e:
-            raise Unavailable(f"Couldn't read Chat 2's database: {e}")
+            raise Unavailable("unreadable", f"Couldn't read Chat 2's database: {e}", e)
         finally:
             con.close()
         for receiver, rowid, *row in rows:
@@ -399,8 +399,8 @@ def read_settings():
     raw = raw if isinstance(raw, dict) else {}
     names, start = raw.get("names"), raw.get("start_with")
     return {
-        "names": {k: str(v) for k, v in names.items() if k in LABELS} if isinstance(names, dict) else {},
-        "start": [c for c in start if c in LABELS] if isinstance(start, list) else [],
+        "names": {k: str(v) for k, v in names.items() if k in KNOWN} if isinstance(names, dict) else {},
+        "start": [c for c in start if c in KNOWN] if isinstance(start, list) else [],
         "folder": raw["folder"] if isinstance(raw.get("folder"), str) else None,
         "messenger_folder": raw["messenger_folder"] if isinstance(raw.get("messenger_folder"), str) else None,
     }
@@ -431,6 +431,7 @@ def find_messenger(plugins):
 
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+          "/lang.js": ("lang.js", "text/javascript; charset=utf-8"),
           "/style.css": ("style.css", "text/css; charset=utf-8"),
           "/logo.svg": ("logo.svg", "image/svg+xml")}
 
@@ -452,9 +453,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 settings = server.settings()
                 code, body = 200, {**server.log.since(since, gen), "start": settings["start"],
-                                   "labels": {**LABELS, **settings["names"]}}
+                                   "names": settings["names"]}
             except Unavailable as e:
-                code, body = 503, {"error": str(e)}
+                code, body = 503, {"error": str(e), "code": e.code, "details": e.details}
             return self.reply(code, json.dumps(body, ensure_ascii=False).encode(), "application/json")
         if url.path == "/game-font.ttf":  # the game's own symbols, from Chat 2's folder
             try:

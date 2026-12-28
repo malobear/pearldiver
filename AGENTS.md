@@ -11,6 +11,13 @@
 - No em dashes in docs, page copy or commit messages. Use a period, comma, colon or parentheses.
 - Write for players, not developers. Say what a thing does before how it works.
 
+## Translations
+
+- Page text lives in `web/lang.js`, in English, Japanese, German and French. Change all four together.
+- Use the game's own terms for game things. Its log filter settings have the channel names.
+- German says "du", French says "vous", Japanese uses the polite form.
+- `README.ja.md`, `README.de.md` and `README.fr.md` are shorter versions of `README.md`. Keep them in step.
+
 ## Privacy
 
 - Never commit real chat. Screenshots, tests and examples use the invented chat in `demo.py`.
