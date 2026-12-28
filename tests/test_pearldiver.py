@@ -3,9 +3,10 @@ import sys
 import tempfile
 import threading
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.client import HTTPConnection
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -103,7 +104,7 @@ class Reading(Base):
     def test_names_with_accents_worlds_and_party_numbers(self):
         chunk = lambda t, link=None: [0, [1, link, 14, None, None, False, t]]
         raw = demo.pack([chunk("(\ue091"), chunk("Élan K'tahl", [255, b"x"]), [1, [1, None, 88]], chunk("Gilgamesh"), chunk(") ")])
-        msg, own = pearldiver.decode(1, 0, 14, raw, demo.pack([[1, [2, None, 54]], chunk("Hello!"), [1, [2, None, 55]]]))
+        msg, own = pearldiver.decode(0, 14, raw, demo.pack([[1, [2, None, 54]], chunk("Hello!"), [1, [2, None, 55]]]))
         self.assertEqual((msg["n"], msg["w"], own), ("Élan K'tahl", "Gilgamesh", False))
         self.assertEqual(msg["x"], "\ue040Hello!\ue041")
 
@@ -111,6 +112,119 @@ class Reading(Base):
         with self.assertRaises(pearldiver.Unavailable) as caught:
             self.log.since(0, 0)
         self.assertIn(str(self.folder), str(caught.exception))
+
+
+class Messenger(Base):
+    HANA_TAB = f"{demo.HANA}@{demo.WORLD}"
+
+    def setUp(self):
+        super().setUp()
+        self.tabs = self.folder / "Messenger"
+        self.log = pearldiver.Log(self.folder, self.tabs)
+        self.addCleanup(self.log.close)
+
+    def texts(self, seen=None):
+        self.seen = self.log.since(*((seen["last"], seen["gen"]) if seen else (0, 0)))
+        return [m["x"] for m in self.seen["messages"]]
+
+    def test_shows_a_message_once_when_both_plugins_saved_it(self):
+        demo.build(self.folder, NOW)
+        self.assertGreater(len(list(self.tabs.glob("*.txt"))), 1)
+        self.assertEqual(len(self.texts()), sum(len(lines) for _, lines in demo.NIGHTS))
+
+    def test_works_without_chat2(self):
+        demo.add_messenger(self.tabs, NOW, self.HANA_TAB, demo.HANA, "received")
+        demo.add_messenger(self.tabs, NOW + timedelta(seconds=5), self.HANA_TAB, demo.ME, "sent: it has a colon")
+        self.assertEqual(self.texts(), ["received", "sent: it has a colon"])
+        received, sent = self.seen["messages"]
+        self.assertEqual((received["c"], received["n"], received.get("k")), ("tell", demo.HANA, None))
+        self.assertEqual((sent["c"], sent["n"], sent["k"]), ("tell", demo.HANA, "out"))
+        self.assertEqual(self.seen["me"][sent["r"]], demo.ME)
+        self.assertEqual(received["t"], int(NOW.timestamp() * 1000))
+
+    def test_adds_tells_from_before_chat2(self):
+        con = self.live()
+        demo.add(con, NOW, demo.CWLS1, demo.ME, "in chat 2")
+        con.commit()
+        demo.add_messenger(self.tabs, NOW - timedelta(days=90), self.HANA_TAB, demo.ME, "older")
+        self.assertEqual(sorted(self.texts()), ["in chat 2", "older"])
+        self.assertEqual(self.seen["me"], {0: demo.ME})  # same character, not a second one
+
+    def test_saying_the_same_thing_twice_stays_twice(self):
+        con = self.live()
+        for seconds in (0, 4):
+            when = NOW + timedelta(seconds=seconds)
+            demo.add(con, when, demo.TELL_IN, demo.HANA, "lol")
+            demo.add_messenger(self.tabs, when, self.HANA_TAB, demo.HANA, "lol")
+        con.commit()
+        self.assertEqual(self.texts(), ["lol", "lol"])
+
+    def test_live_tell_waits_for_chat2_then_shows_once(self):
+        con = self.live()
+        demo.add(con, NOW, demo.TELL_IN, demo.HANA, "earlier")
+        con.commit()
+        demo.add_messenger(self.tabs, NOW, self.HANA_TAB, demo.HANA, "earlier")
+        self.assertEqual(self.texts(), ["earlier"])
+        now = datetime.now()
+        demo.add_messenger(self.tabs, now, self.HANA_TAB, demo.HANA, "live")
+        self.assertEqual(self.texts(self.seen), [])
+        demo.add(con, now, demo.TELL_IN, demo.HANA, "live")
+        con.commit()
+        self.assertEqual(self.texts(self.seen), ["live"])
+        with mock.patch.object(pearldiver, "HOLD", 0):
+            self.assertEqual(self.texts(self.seen), [])
+
+    def test_live_tell_that_chat2_never_saves_still_shows(self):
+        con = self.live()
+        demo.add(con, NOW, demo.CWLS1, demo.TILLY, "hello")
+        con.commit()
+        demo.add_messenger(self.tabs, datetime.now(), self.HANA_TAB, demo.HANA, "only here")
+        self.assertEqual(self.texts(), ["hello"])
+        with mock.patch.object(pearldiver, "HOLD", 0):
+            self.assertEqual(self.texts(self.seen), ["only here"])
+
+    def test_reads_channel_tabs_and_separate_character_logs(self):
+        demo.add_messenger(self.tabs, NOW, "FreeCompany@", demo.TILLY, "fc line")
+        demo.add_messenger(self.tabs / f"{demo.ME}@{demo.WORLD}", NOW, "CrossLinkShell2@", demo.TILLY, "cwls line")
+        demo.add_messenger(self.tabs, NOW, "StandardEmote@", demo.TILLY, "Tilly Quickbarrel waves.")
+        self.texts()
+        found = {m["c"]: (m["n"], m["x"]) for m in self.seen["messages"]}
+        self.assertEqual(found, {"fc": (demo.TILLY, "fc line"), "cwls2": (demo.TILLY, "cwls line"),
+                                 "emote": ("", "Tilly Quickbarrel waves.")})
+
+    def test_skips_group_tabs_notices_and_half_written_lines(self):
+        demo.add_messenger(self.tabs, NOW, "Raid night@Eng", demo.TILLY, "group")
+        demo.add_messenger(self.tabs, NOW, self.HANA_TAB, demo.HANA, "kept")
+        tab = self.tabs / f"{self.HANA_TAB}.txt"
+        with open(tab, "ab") as f:
+            f.write(b"[2026.03.14 20:00:01 -05:00] System: Message could not be sent.\r\n[2026.03.14 20:0")
+        self.assertEqual(self.texts(), ["kept"])
+        with open(tab, "ab") as f:
+            f.write(f"0:02 -05:00] From {self.HANA_TAB}: finished\r\n".encode())
+        self.assertEqual(self.texts(self.seen), ["finished"])
+
+    def test_starts_over_when_a_log_is_cleared_or_chat2_appears(self):
+        for line in ("one", "two"):
+            demo.add_messenger(self.tabs, NOW, self.HANA_TAB, demo.HANA, line)
+        self.texts()
+        (self.tabs / f"{self.HANA_TAB}.txt").write_bytes(b"")
+        demo.add_messenger(self.tabs, NOW, self.HANA_TAB, demo.HANA, "new")
+        self.assertEqual(self.texts(self.seen), ["new"])
+        self.assertTrue(self.seen["reset"])
+        con = self.live()
+        demo.add(con, NOW, demo.TELL_IN, demo.HANA, "new")
+        con.commit()
+        self.assertEqual(self.texts(self.seen), ["new"])
+        self.assertTrue(self.seen["reset"])
+
+    def test_finds_the_folder_picked_in_messenger(self):
+        self.assertEqual(pearldiver.find_messenger(self.folder), self.tabs)
+        self.tabs.mkdir()
+        windows = pearldiver.os.name == "nt"
+        picked = "C:\\Logs" if windows else "Z:\\home\\me\\Logs"
+        for custom, expected in (("", self.tabs), (picked, Path("C:/Logs" if windows else "/home/me/Logs"))):
+            (self.tabs / "DefaultConfig.json").write_text(json.dumps({"LogStorageFolder": custom}), "utf-8-sig")
+            self.assertEqual(pearldiver.find_messenger(self.folder), expected)
 
 
 class Serving(Base):

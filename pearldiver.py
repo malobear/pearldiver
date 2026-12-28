@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pearldiver: search and read back your FFXIV chat history, saved by the Chat 2 plugin.
+"""Pearldiver: search and read back your FFXIV chat history, saved by the Chat 2 and Messenger plugins.
 
 Runs a small web page on this computer only. It never opens the live database:
 it copies the files and reads the copy, so it can't lock or change anything the
@@ -18,7 +18,8 @@ import tempfile
 import threading
 import time
 import webbrowser
-from collections import Counter
+from collections import Counter, defaultdict
+from datetime import datetime
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,6 +29,8 @@ HERE = Path(__file__).resolve().parent
 WEB = HERE / "web"
 DB = "chat-sqlite.db"
 IDLE_EXIT = 60 * 60  # quit after an hour with no open page
+SAME_LINE = 15_000   # ms: Chat 2 and Messenger stamp the same message up to about a second apart
+HOLD = 10_000        # ms: how long to let Chat 2 save a message before trusting Messenger's copy
 
 # Chat 2's ChatType number -> channel. Anything not listed (system lines, NPCs, loot) is skipped.
 CHANNELS = {10: "say", 11: "shout", 30: "shout", 12: "tell", 13: "tell", 14: "party",
@@ -104,11 +107,11 @@ def flatten(chunks):
     return "".join(out)
 
 
-def decode(rowid, date, chat_type, sender, content):
+def decode(date, chat_type, sender, content):
     """One database row -> (message for the page, was it sent by this player)."""
     chunks = unpack(sender)
     who = NAME.search(re.sub(r"^\[[^\]]*\]", "", flatten(chunks)))
-    msg = {"i": rowid, "t": date, "c": CHANNELS[chat_type],
+    msg = {"t": date, "c": CHANNELS[chat_type],
            "n": who[1] if who else "", "x": flatten(unpack(content)).replace("\0", " @ ").strip()}
     if who and who[2]:
         msg["w"] = who[2]
@@ -121,15 +124,56 @@ def decode(rowid, date, chat_type, sender, content):
     return msg, own
 
 
+# XIV Messenger keeps one text file per conversation: "Name@World.txt" for tells, or the channel's name.
+MESSENGER_LINE = re.compile(r"^\[([^\]]+)\] From ([^@:]*)(?:@([^:]*))?: (.*)$")
+MESSENGER_CHANNELS = {"Say": "say", "Yell": "shout", "Shout": "shout", "Party": "party", "CrossParty": "party",
+                      "Alliance": "alliance", "FreeCompany": "fc", "NoviceNetwork": "novice",
+                      "CustomEmote": "emote", "StandardEmote": "emote", "PvPTeam": "pvp"}
+MESSENGER_CHANNELS.update({f"Ls{i}": f"ls{i}" for i in range(1, 9)})
+MESSENGER_CHANNELS.update({f"CrossLinkShell{i}": f"cwls{i}" for i in range(1, 9)})
+
+
+def messenger_channel(stem):
+    return MESSENGER_CHANNELS.get(stem.split("@")[0], "tell")
+
+
+def decode_messenger(stem, line):
+    """One line of a Messenger file -> (message for the page, the name you used), or None for notices."""
+    m = MESSENGER_LINE.match(line)
+    if not m:
+        return None
+    when, name, world, body = m.groups()
+    if not body.strip():
+        return None
+    channel = messenger_channel(stem)
+    msg = {"t": int(datetime.strptime(when, "%Y.%m.%d %H:%M:%S %z").timestamp() * 1000),
+           "c": channel, "n": name, "x": body.strip()}
+    if channel == "emote":
+        msg["k"] = "emote"
+        if stem.startswith("StandardEmote"):
+            msg["n"] = ""  # these lines already say who did it
+    if channel != "tell" or f"{name}@{world}" == stem:
+        return msg, None
+    msg.update(n=stem.split("@")[0], k="out")  # your side of a tell: file it under who it was to
+    return msg, name
+
+
+def same_line(msg):
+    """Matches a message to its copy from the other plugin, whatever symbols each one kept."""
+    letters = re.sub(r"[\W_]+", "", msg["x"]).lower()
+    return msg["c"], msg["n"], msg.get("k"), letters or msg["x"]
+
+
 class Unavailable(Exception):
     pass
 
 
 class Log:
-    """The player chat in one Chat 2 folder, kept up to date as the game writes to it."""
+    """Player chat from Chat 2 and Messenger, kept up to date as the game writes to it."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, messenger=None):
         self.folder = Path(folder)
+        self.messenger = Path(messenger) if messenger else None
         self.lock = threading.Lock()
         self.tmp = Path(tempfile.mkdtemp(prefix="pearldiver-"))  # private to this user
         self.gen = int(time.time())
@@ -137,9 +181,14 @@ class Log:
         self.clear()
 
     def clear(self):
-        self.stamp = None
+        self.stamp = None    # Chat 2's files when last read; None when there's no Chat 2 history
         self.messages = []
+        self.count = 0       # messages are numbered in the order they were read
         self.last_row = 0
+        self.read = {}       # Messenger file -> how many bytes have been read
+        self.waiting = []    # Messenger lines that Chat 2 may still save itself
+        self.shared = set()  # channels Messenger logs, so the only ones that can show up twice
+        self.from_chat2 = defaultdict(list)  # same_line -> times not yet matched to a Messenger line
         self.receivers = {}  # character id -> small number, so ids never reach the page
         self.own = {}        # small number -> names seen on that character's own messages
 
@@ -177,7 +226,7 @@ class Log:
         for _ in range(8):
             before = self.signature()
             if before[0] is None:
-                raise Unavailable(f"No Chat 2 history found in {self.folder}")
+                raise Unavailable("Chat 2's history went missing. Trying again.")
             for old in self.tmp.iterdir():
                 old.unlink()
             files = [self.folder / DB]
@@ -188,38 +237,120 @@ class Log:
             time.sleep(0.05)
         raise Unavailable("Chat 2's database is busy. Trying again.")
 
+    def start_over(self):
+        self.clear()
+        self.gen += 1
+
+    def add(self, msg, receiver, own):
+        self.count += 1
+        msg["i"] = self.count
+        msg["r"] = self.receivers.setdefault(receiver, len(self.receivers))
+        if own:
+            self.own.setdefault(msg["r"], Counter())[own] += 1
+        self.messages.append(msg)
+
     def refresh(self):
         with self.lock:
-            if self.stamp and self.signature() == self.stamp:
-                return
-            stamp = self.snapshot()
-            con = sqlite3.connect(str(self.tmp / DB))
+            files = self.messenger_files()
+            chat2 = self.signature()[0] is not None
+            if not chat2 and not files:
+                looked = f"{self.folder} or {self.messenger}" if self.messenger else self.folder
+                raise Unavailable(f"No Chat 2 or Messenger history found in {looked}")
+            shared = {messenger_channel(f.stem) for f in files}
+            # Start again if Chat 2 was installed or removed, or Messenger began logging another channel.
+            if self.count and (chat2 != bool(self.stamp) or not shared <= self.shared):
+                self.start_over()
+            self.shared = shared
+            if chat2:
+                self.read_chat2()
+            self.read_messenger(files, chat2)
+
+    def read_chat2(self):
+        if self.signature() == self.stamp:
+            return
+        stamp = self.snapshot()
+        con = sqlite3.connect(str(self.tmp / DB))
+        try:
+            top = con.execute("select coalesce(max(rowid), 0) from messages").fetchone()[0]
+            if top < self.last_row:  # history was cleared or rebuilt
+                shared = self.shared
+                self.start_over()
+                self.shared = shared
+            marks = ",".join("?" * len(CHANNELS))
+            rows = con.execute(
+                "select Receiver, rowid, Date, ChatType, Sender, Content from messages "
+                f"where rowid > ? and Deleted = 0 and ChatType in ({marks}) order by rowid",
+                (self.last_row, *CHANNELS)).fetchall()
+        except sqlite3.Error as e:
+            raise Unavailable(f"Couldn't read Chat 2's database: {e}")
+        finally:
+            con.close()
+        for receiver, rowid, *row in rows:
             try:
-                top = con.execute("select coalesce(max(rowid), 0) from messages").fetchone()[0]
-                if top < self.last_row:  # history was cleared or rebuilt
-                    self.clear()
-                    self.gen += 1
-                marks = ",".join("?" * len(CHANNELS))
-                rows = con.execute(
-                    "select Receiver, rowid, Date, ChatType, Sender, Content from messages "
-                    f"where rowid > ? and Deleted = 0 and ChatType in ({marks}) order by rowid",
-                    (self.last_row, *CHANNELS)).fetchall()
-            except sqlite3.Error as e:
-                raise Unavailable(f"Couldn't read Chat 2's database: {e}")
-            finally:
-                con.close()
-            for receiver, *row in rows:
-                try:
-                    msg, own = decode(*row)
-                except (ValueError, IndexError, TypeError) as e:
-                    print(f"skipped row {row[0]}: {e}", file=sys.stderr)
+                msg, own = decode(*row)
+            except (ValueError, IndexError, TypeError) as e:
+                print(f"skipped row {rowid}: {e}", file=sys.stderr)
+                continue
+            self.add(msg, receiver, msg["n"] if own else None)
+            if msg["c"] in self.shared:
+                self.from_chat2[same_line(msg)].append(msg["t"])
+        self.last_row = top
+        self.stamp = stamp
+
+    def messenger_files(self):
+        """Conversation files, including the per-character folders made by "separate logs"."""
+        if not self.messenger or not self.messenger.is_dir():
+            return []
+        folders = [self.messenger, *(p for p in self.messenger.iterdir() if "@" in p.name and p.is_dir())]
+        # Group tabs mix several channels without saying which, so they're left out.
+        return sorted(f for folder in folders for f in folder.glob("*@*.txt")
+                      if not f.stem.endswith(("@Eng", "@Super")))
+
+    def read_messenger(self, files, chat2):
+        for f in files:
+            try:
+                size, done = f.stat().st_size, self.read.get(f, 0)
+                if size == done:
                     continue
-                msg["r"] = self.receivers.setdefault(receiver, len(self.receivers))
-                if own:
-                    self.own.setdefault(msg["r"], Counter())[msg["n"]] += 1
-                self.messages.append(msg)
-            self.last_row = top
-            self.stamp = stamp
+                if size < done:  # the file was cleared or replaced, so read everything again
+                    self.start_over()
+                    self.shared = {messenger_channel(f.stem) for f in files}
+                    if chat2:
+                        self.read_chat2()
+                    return self.read_messenger(files, chat2)
+                with open(f, "rb") as src:
+                    src.seek(done)
+                    new = src.read()
+            except OSError as e:
+                print(f"skipped {f.name}: {e}", file=sys.stderr)
+                continue
+            new = new[:new.rfind(b"\n") + 1]  # leave a half-written line for next time
+            self.read[f] = done + len(new)
+            for line in new.decode("utf-8-sig", "replace").split("\n"):
+                try:
+                    found = decode_messenger(f.stem, line.rstrip("\r"))
+                except (ValueError, OverflowError):
+                    continue
+                if found:
+                    self.waiting.append(found)
+        now, still_waiting = time.time() * 1000, []
+        for msg, own in sorted(self.waiting, key=lambda w: w[0]["t"]):
+            times = self.from_chat2.get(same_line(msg), [])
+            match = min(times, key=lambda t: abs(t - msg["t"]), default=None)
+            if match is not None and abs(match - msg["t"]) <= SAME_LINE:
+                times.remove(match)
+            elif chat2 and now - msg["t"] < HOLD:
+                still_waiting.append((msg, own))
+            else:
+                self.add(msg, self.receiver_named(own), own)
+        self.waiting = still_waiting
+
+    def receiver_named(self, own):
+        """Messenger knows characters by name, Chat 2 by number. Use Chat 2's where the name is known."""
+        for receiver, r in self.receivers.items():
+            if own and own in self.own.get(r, ()):
+                return receiver
+        return own or ""
 
     def game_running(self):
         at, state = self.running
@@ -238,7 +369,7 @@ class Log:
         self.refresh()
         with self.lock:
             fresh = gen != self.gen
-            return {"gen": self.gen, "reset": fresh, "last": self.last_row,
+            return {"gen": self.gen, "reset": fresh, "last": self.count,
                     "messages": self.messages if fresh else self.newer_than(row),
                     "me": {r: names.most_common(1)[0][0] for r, names in self.own.items()},
                     "game": self.game_running()}
@@ -271,6 +402,7 @@ def read_settings():
         "names": {k: str(v) for k, v in names.items() if k in LABELS} if isinstance(names, dict) else {},
         "start": [c for c in start if c in LABELS] if isinstance(start, list) else [],
         "folder": raw["folder"] if isinstance(raw.get("folder"), str) else None,
+        "messenger_folder": raw["messenger_folder"] if isinstance(raw.get("messenger_folder"), str) else None,
     }
 
 
@@ -281,6 +413,20 @@ def default_folder():
     if sys.platform == "darwin":
         return home / "Library/Application Support/XIV on Mac/pluginConfigs/ChatTwo"
     return home / ".xlcore/pluginConfigs/ChatTwo"
+
+
+def find_messenger(plugins):
+    """Messenger's folder, or the one picked in its own settings."""
+    folder = Path(plugins) / "Messenger"
+    try:
+        custom = json.loads((folder / "DefaultConfig.json").read_text("utf-8-sig")).get("LogStorageFolder")
+    except (OSError, ValueError, AttributeError):
+        custom = None
+    if not isinstance(custom, str) or not custom.strip():
+        return folder
+    if os.name != "nt" and custom[:2].upper() == "Z:":  # how Wine writes a Mac or Linux path
+        custom = custom[2:].replace("\\", "/")
+    return Path(custom)
 
 
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -363,8 +509,9 @@ def already_running(port):
 
 
 def main():
-    p = argparse.ArgumentParser(prog="pearldiver", description="Search and read back your FFXIV Chat 2 history.")
+    p = argparse.ArgumentParser(prog="pearldiver", description="Search and read back your FFXIV chat history.")
     p.add_argument("--folder", help="Chat 2's folder, if it isn't in the usual place")
+    p.add_argument("--messenger-folder", help="XIV Messenger's log folder, if it isn't in the usual place")
     p.add_argument("--port", type=int, help="port to use (default 4714)")
     p.add_argument("--demo", action="store_true", help="try it with made-up chat, no game needed")
     p.add_argument("--no-browser", action="store_true", help="don't open the page automatically")
@@ -384,11 +531,13 @@ def main():
         import demo
         demo_dir = tempfile.mkdtemp(prefix="pearldiver-demo-")
         demo.build(demo_dir)
-        folder, settings = demo_dir, lambda: demo.SETTINGS
+        folder, messenger, settings = demo_dir, Path(demo_dir) / "Messenger", lambda: demo.SETTINGS
     else:
-        folder = args.folder or read_settings()["folder"] or default_folder()
+        chosen = read_settings()
+        folder = Path(args.folder or chosen["folder"] or default_folder()).expanduser()
+        messenger = args.messenger_folder or chosen["messenger_folder"] or find_messenger(folder.parent)
 
-    log = Log(Path(folder).expanduser())
+    log = Log(folder, Path(messenger).expanduser())
     try:
         server = Server(log, port, settings)
     except OSError as e:
