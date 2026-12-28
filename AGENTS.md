@@ -21,4 +21,5 @@
 
 - Python standard library only, working on Python 3.9 (the version that ships with Apple's tools).
 - Never open or write to Chat 2's live database. Copy it and read the copy.
+- Only ever read Messenger's text files.
 - Run `python3 -m unittest discover -s tests` before committing.

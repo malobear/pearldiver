@@ -6,9 +6,10 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Pearldiver is a free, open-source chat log viewer for Final Fantasy XIV (FFXIV).** It searches the
-history saved by the [Chat 2](https://github.com/Infiziert90/ChatTwo) (ChatTwo) Dalamud plugin and lets you
-read it back in your browser, night by night, even when the game is closed. Linkshells, tells, free
-company, party, say and emotes are all there. Everything stays on your computer.
+history saved by the [Chat 2](https://github.com/Infiziert90/ChatTwo) (ChatTwo) and
+[XIV Messenger](https://github.com/NightmareXIV/XIVInstantMessenger) Dalamud plugins and lets you read it
+back in your browser, night by night, even when the game is closed. Linkshells, tells, free company,
+party, say and emotes are all there. Everything stays on your computer.
 
 It's for the morning after: what plot did she say, when are we meeting, what was that song?
 
@@ -21,7 +22,8 @@ It's for the morning after: what plot did she say, when are we meeting, what was
 - **Reads like a conversation.** Chat is grouped into nights that run noon to noon, so a session that goes
   past midnight stays in one piece. Quiet spells are marked, so you can see where a conversation picked up again.
 - **Searches every night at once.** Click a result to jump to that line, with everything said around it.
-- **Works with the game closed.** It reads the history Chat 2 has already saved.
+- **Works with the game closed.** It reads the history your plugins have already saved.
+- **Works with Chat 2, Messenger or both.** With both, a tell they each saved shows up once.
 - **Updates live while you play.** New messages show up within a couple of seconds.
 - **Shows only the channels you want.** Tick one linkshell on its own, or mix in tells, party and emotes.
 - **Names your linkshells.** Call them what you like instead of "Cross-world linkshell 5".
@@ -31,8 +33,13 @@ It's for the morning after: what plot did she say, when are we meeting, what was
 
 ## Install
 
-You need the [Chat 2](https://github.com/Infiziert90/ChatTwo) plugin, which saves the history, and Python 3.9 or
-newer. There's nothing else to install.
+You need Python 3.9 or newer, and at least one of these plugins, which save the history:
+
+- **[Chat 2](https://github.com/Infiziert90/ChatTwo)** saves every chat channel. This is the one to get.
+- **[XIV Messenger](https://github.com/NightmareXIV/XIVInstantMessenger)** saves tells, plus any channels you've
+  opened as Messenger tabs.
+
+There's nothing else to install.
 
 1. **[Download Pearldiver](https://github.com/malobear/pearldiver/archive/refs/heads/main.zip)** and unzip it
    somewhere you'll keep it.
@@ -77,6 +84,8 @@ Settings are optional. Copy `settings.example.json` to `settings.json` and chang
 - **`names`** renames channels. Linkshells are `ls1` to `ls8`, cross-world linkshells are `cwls1` to `cwls8`.
 - **`start_with`** picks the channels ticked the first time you open it. The others are `say`, `shout`, `tell`,
   `party`, `alliance`, `fc`, `novice`, `emote` and `pvp`.
+- **`messenger_folder`** is Messenger's log folder. You only need it if Pearldiver can't find it: it already
+  looks next to Chat 2's folder, and in the folder picked in Messenger's own settings.
 - **`folder`** is Chat 2's folder, if Pearldiver can't find it. The usual places are:
 
 | System | Folder |
@@ -100,10 +109,16 @@ There's more in [how it works](docs/how-it-works.md).
 
 **Where does FFXIV save chat logs?**
 The game keeps its own log files, but they're hard to read and don't go back very far. Chat 2 keeps a fuller
-history in a database called `chat-sqlite.db`, and that's what Pearldiver reads.
+history in a database called `chat-sqlite.db`, and Messenger keeps a text file for each person you send tells
+to. Pearldiver reads both.
 
 **How far back does it go?**
-To whenever you installed Chat 2, unless you've cleared its history. Chat from before that isn't there.
+To whenever you installed Chat 2, unless you've cleared its history. If you used Messenger before that, your
+older tells show up too.
+
+**Does it work with XIV Messenger on its own?**
+Yes. You'll see your tells and any channels Messenger logs. Messenger's group tabs are left out, because its
+files don't say which channel each message came from.
 
 **Can I read old tells and linkshell messages with the game closed?**
 Yes. Open Pearldiver and tick the channels you want.
@@ -112,8 +127,8 @@ Yes. Open Pearldiver and tick the channels you want.
 It does: type `/chat2Viewer` in game. Pearldiver is for reading outside the game, by night, with quick search.
 
 **It says no history was found.**
-Check that Chat 2 is installed and has saved some chat. If it's in an unusual place, set `folder` in
-`settings.json`, or start with `--folder "path/to/ChatTwo"`.
+Check that Chat 2 or Messenger is installed and has saved some chat. If they're in an unusual place, set
+`folder` or `messenger_folder` in `settings.json`.
 
 **How do I stop it?**
 Press Ctrl+C in its window, or just close the page. It stops by itself after an hour with no page open.
@@ -126,7 +141,7 @@ Press Ctrl+C in its window, or just close the page. It stops by itself after an 
 
 ## Good to know
 
-Pearldiver is a fan-made tool. It isn't made by, or affiliated with, the Chat 2 developers, Dalamud,
+Pearldiver is a fan-made tool. It isn't made by, or affiliated with, the Chat 2 or XIV Messenger developers, Dalamud,
 XIVLauncher or Square Enix. FINAL FANTASY is a registered trademark of Square Enix Holdings Co., Ltd.
 
 ## License

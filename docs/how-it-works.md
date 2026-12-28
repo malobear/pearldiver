@@ -4,7 +4,7 @@ Pearldiver is a small Python program and one web page. It has no dependencies to
 
 | File | What it does |
 |---|---|
-| `pearldiver.py` | Reads Chat 2's history and serves the page to your own computer |
+| `pearldiver.py` | Reads the saved history and serves the page to your own computer |
 | `web/` | The page: nights, search, channels and live updates |
 | `demo.py` | Made-up chat for `--demo`, the screenshots and the tests |
 | `tests/` | Tests, run on Windows, macOS and Linux for every change |
@@ -18,6 +18,18 @@ Pearldiver decodes itself.
 Pearldiver only reads player chat. System lines, NPC dialogue, loot and battle messages are skipped, and
 so is anything Chat 2 has marked as deleted.
 
+XIV Messenger saves plain text instead, one file per conversation, named after the other player or the channel.
+Each line has a time, who said it and the message. Its own notices, such as "message could not be sent", are
+skipped. So are group tabs, because their files don't say which channel a message came from.
+
+## Using both plugins
+
+Chat 2 and Messenger often save the same tell, about a second apart. Pearldiver treats two copies as one message
+when they have the same channel, the same person, the same direction and the same words, within 15 seconds.
+Each copy can only be matched once, so saying "lol" twice still shows twice.
+
+A new message that only Messenger has saved waits up to 10 seconds, in case Chat 2 is about to save it too.
+
 ## Why it can't break your chat history
 
 The game writes to the database while you play, so Pearldiver never opens it. Instead it:
@@ -26,6 +38,8 @@ The game writes to the database while you play, so Pearldiver never opens it. In
 2. Copies them to a private temporary folder. On a Mac this is an instant clone.
 3. Checks that nothing changed during the copy, and tries again if it did.
 4. Reads the new messages from the copy.
+
+Messenger's text files are only ever read, a little at a time as they grow.
 
 The copy is deleted when Pearldiver stops normally. If it's force-quit or the computer crashes, the copy
 stays in the system's temporary folder until that gets cleaned up.
@@ -38,7 +52,7 @@ stays in the system's temporary folder until that gets cleaned up.
 - It makes no outside requests, and has no accounts or analytics.
 
 Other programs running on your computer could still open the page, the same as they could already read
-Chat 2's database.
+your plugins' files.
 
 ## Nights
 

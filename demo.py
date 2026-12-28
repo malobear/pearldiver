@@ -1,14 +1,15 @@
-"""Made-up chat in Chat 2's database format, for `--demo`, the screenshots and the tests.
+"""Made-up chat in the formats Chat 2 and Messenger use, for `--demo`, the screenshots and the tests.
 
 Every character and message here is invented.
 """
 import sqlite3
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-ME = "Wren Ashdown"
-SETTINGS = {"names": {"cwls1": "Midnight Crew"}, "start": ["cwls1", "tell", "emote"], "folder": None}
+ME, WORLD = "Wren Ashdown", "Demo"
+SETTINGS = {"names": {"cwls1": "Midnight Crew"}, "start": ["cwls1", "tell", "emote"], "folder": None,
+            "messenger_folder": None}
 
 SAY, TELL_OUT, TELL_IN, PARTY, FC, CUSTOM_EMOTE, STANDARD_EMOTE, CWLS1, SYSTEM = 10, 12, 13, 14, 24, 28, 29, 37, 57
 TILLY, OSKAR, HANA = "Tilly Quickbarrel", "Oskar Fenwick", "Hana Moonvale"
@@ -121,6 +122,16 @@ def create(folder):
     return con
 
 
+def add_messenger(folder, when, tab, who, line):
+    """One line in Messenger's text log. `tab` is who the conversation is with, or a channel name."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = when.astimezone(timezone(timedelta(hours=-5)))
+    zone = stamp.strftime("%z")
+    with open(folder / f"{tab}.txt", "ab") as f:
+        f.write(f"[{stamp:%Y.%m.%d %H:%M:%S} {zone[:3]}:{zone[3:]}] From {who}@{WORLD}: {line}\r\n".encode("utf-8"))
+
+
 def build(folder, now=None):
     now = now or datetime.now()
     today = (now if now.hour >= 12 else now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -131,7 +142,10 @@ def build(folder, now=None):
         for i, (clock, kind, who, line) in enumerate(lines):
             hour, minute = map(int, clock.split(":"))
             day = today - timedelta(days=ago) + timedelta(days=hour < 12)
-            add(con, day.replace(hour=hour, minute=minute, second=i % 60), kind, who, line)
+            when = day.replace(hour=hour, minute=minute, second=i % 60)
+            add(con, when, kind, who, line)
+            if kind in (TELL_IN, TELL_OUT):  # both plugins save tells
+                add_messenger(Path(folder) / "Messenger", when, f"{who}@{WORLD}", ME if kind == TELL_OUT else who, line)
     add(con, now, SYSTEM, "", "System messages like this one are left out.")
     con.commit()
     con.close()

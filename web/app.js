@@ -144,7 +144,7 @@ function showNight(key, target) {
   sidebar(all);
   if (!state.night) {
     $("title").textContent = "Pearldiver"; $("subtitle").textContent = "";
-    $("log").append(el("p", "empty", !on ? "Chat 2 hasn't saved any chat yet. Messages will show up here as you play." : on.length ? "No messages saved in these channels yet." : "Turn on a channel to see its messages."));
+    $("log").append(el("p", "empty", !on ? "No chat has been saved yet. Messages will show up here as you play." : on.length ? "No messages saved in these channels yet." : "Turn on a channel to see its messages."));
     return;
   }
   const list = all.get(state.night);
@@ -240,7 +240,8 @@ function receive(data) {
   Object.assign(state, { gen: data.gen, last: data.last, me: data.me, labels: data.labels });
   if (data.reset) state.messages = [];
   for (const m of data.messages) { m.d = nightOf(m.t); state.messages.push(m); }
-  if (data.reset) state.messages.sort((a, b) => a.t - b.t || a.i - b.i);
+  if (data.messages.length && state.messages.some((m, i, all) => i && all[i - 1].t > m.t))
+    state.messages.sort((a, b) => a.t - b.t || a.i - b.i);
   if (!on && state.messages.length) {
     const used = [...new Set(state.messages.map((m) => m.c))], start = data.start.filter((c) => used.includes(c));
     on = start.length ? start : used.filter((c) => c !== "shout" && c !== "novice");
